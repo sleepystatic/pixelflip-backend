@@ -46,6 +46,7 @@ os.environ.update({
     'SCRAPE_MAX_WORKERS': str(args.workers),
     'DESCRIPTION_SCAN_ENABLED': '0', 'MERCARI_ALLOW_CAPTURE': '0',
     'OFFERUP_LISTING_API': '0',          # replayed traffic only: never a live OfferUp lookup
+    'OFFERUP_BROWSER_PAGE': '0',         # ...and never a real browser page
     'FB_LEAN_FETCH': '1', 'OFFERUP_BROWSERLESS': '1',
     'AI_IMAGE_FILTER_PLATFORMS': '',
 })

@@ -122,8 +122,8 @@ S._paced = rec_paced
 
 def reset():
     S._OU_DETAIL_CACHE.clear()
-    S._OU_LISTING_WALL.update(fails=0, until=0.0)
-    S._OU_ITEM_WALL.update(fails=0, until=0.0)
+    for w in (S._OU_LISTING_WALL, S._OU_ITEM_WALL, S._OU_CURL_WALL, S._OU_PAGE_WALL):
+        w.update(fails=0, until=0.0)
     S._offerup_drop_curl_session()
     REPLIES.clear()
     REPLIES[ID_A] = (200, raw_fixture.encode('utf-8'))
@@ -178,7 +178,10 @@ t.eq(S._offerup_listing_via_graphql(ID_B), (False, None, None), 'breaker open ->
 t.eq(len(POSTS), n, '...and NO request')
 t.ok(3000 <= S._OU_LISTING_WALL['until'] - __import__('time').time() <= 3700,
      'cooldown is about an hour (OFFERUP_LISTING_WALL_COOLDOWN_SEC default)')
+t.ok(S._ou_item_wall_open(S._OU_CURL_WALL),
+     '...and the browser-free route rests too (shared with the search, 2026-11-24)')
 S._OU_LISTING_WALL['until'] = 0.0
+S._OU_CURL_WALL['until'] = 0.0
 ok, _, _ = S._offerup_listing_via_graphql(ID_B)
 t.ok(ok and S._OU_LISTING_WALL['fails'] == 0, 'after the cooldown one success closes it')
 

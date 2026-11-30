@@ -52,6 +52,8 @@ SUITES = [
     'smoke_ctx_persist.py',
     'smoke_mercari_capture.py',
     'smoke_stop_and_wall.py',
+    'smoke_ou_browser_page.py',
+    'smoke_ou_page_driver.py',
 ]
 
 

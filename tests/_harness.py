@@ -42,6 +42,9 @@ def bootstrap():
     # OfferUp scan with description keywords looks listings up LIVE; the suites
     # that test the lookup switch it back on over a fake session.
     os.environ['OFFERUP_LISTING_API'] = '0'
+    # ...nor open a real browser for OfferUp's shared page (2026-11-24); the
+    # suites that test it switch it on with a fake driver.
+    os.environ['OFFERUP_BROWSER_PAGE'] = '0'
     os.chdir(REPO)
     try:
         from dotenv import load_dotenv

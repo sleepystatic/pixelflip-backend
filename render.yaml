@@ -131,6 +131,12 @@ services:
       # (OfferUp falls back to titles, said as plain info; the rest unaffected).
       - key: DESCRIPTION_SCAN_ENABLED
         value: "1"
+      # OfferUp (2026-11-24): from Render it refuses browser-free requests and
+      # answers only a browser that has loaded its homepage. So ONE warm page is
+      # kept open on its own thread and shared by every scan, instead of a fresh
+      # browser per search term (~75s each on this CPU). No setting needed;
+      # OFFERUP_BROWSER_PAGE=0 restores the old browser-per-term behaviour.
+      # /health -> checks.offerup shows which route is carrying the searches.
       # --- Post-measurement tuning (hold until you have the Scan timing: lines):
       #       SCRAPE_COALESCE_WINDOW_SEC
       #   NOT lowering OfferUp pacing (OFFERUP_TERM_DELAY_SEC 3s): OfferUp throttles

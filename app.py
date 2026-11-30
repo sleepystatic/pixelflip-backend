@@ -3980,6 +3980,15 @@ def health_check():
         # down must not also make the health check slow (Render times it out).
         if status["checks"].get("database") == "ok":
             status["checks"]["mercari_token"] = _cached_mercari_token_health()
+        # Which OfferUp route is carrying the searches (browser-free, or the
+        # shared browser page), read from memory — no request is made. Added
+        # 2026-11-24 so a deploy can be checked from outside: the free tier
+        # has no shell, and the Live Console only shows one user's scans.
+        try:
+            from scraper_multi_user import offerup_route_health
+            status["checks"]["offerup"] = offerup_route_health()
+        except Exception as e:
+            status["checks"]["offerup"] = {'error': type(e).__name__}
     except Exception as e:
         status["checks"]["version_error"] = type(e).__name__
 

@@ -8,6 +8,7 @@ import re
 import json
 import hashlib
 import threading
+import queue
 import functools
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -3126,6 +3127,16 @@ def _browser_budget():
 
 _BROWSER_SLOTS = threading.BoundedSemaphore(_browser_budget())
 _BROWSER_TL = threading.local()
+# Threads currently blocked waiting for a slot. The shared OfferUp page
+# (_OfferUpPage) holds a slot for as long as it stays warm, so it reads this
+# between requests and steps aside for anyone waiting.
+_BROWSER_WAITERS = [0]
+_BROWSER_WAITERS_LOCK = threading.Lock()
+
+
+def _browser_waiters():
+    with _BROWSER_WAITERS_LOCK:
+        return _BROWSER_WAITERS[0]
 
 
 @contextmanager
@@ -3139,9 +3150,18 @@ def _browser_slot(blocking=True):
     so it can never wait on a slot while its caller holds a pace lock.
     """
     depth = getattr(_BROWSER_TL, 'depth', 0)
-    if depth == 0 and not _BROWSER_SLOTS.acquire(blocking=blocking):
-        yield False
-        return
+    if depth == 0:
+        if blocking:
+            with _BROWSER_WAITERS_LOCK:
+                _BROWSER_WAITERS[0] += 1
+            try:
+                _BROWSER_SLOTS.acquire()
+            finally:
+                with _BROWSER_WAITERS_LOCK:
+                    _BROWSER_WAITERS[0] -= 1
+        elif not _BROWSER_SLOTS.acquire(blocking=False):
+            yield False
+            return
     _BROWSER_TL.depth = depth + 1
     try:
         yield True
@@ -3234,20 +3254,7 @@ def _offerup_fetch_via_curl(term, lat, lon, force_no_proxy=False):
             proxies = {'http': n, 'https': n}
     impersonate = (os.getenv('OFFERUP_TLS_IMPERSONATE') or 'chrome').strip()
     timeout = int(os.getenv('OFFERUP_HTTP_TIMEOUT_SEC', '30'))
-    try:
-        limit = int(os.getenv('OFFERUP_MAX_ROWS_PER_TERM', '30')) or 30
-    except ValueError:
-        limit = 30
-    params = [
-        {'key': 'q', 'value': term},
-        {'key': 'platform', 'value': 'web'},
-        {'key': 'lon', 'value': str(lon)},
-        {'key': 'lat', 'value': str(lat)},
-        {'key': 'limit', 'value': str(limit)},
-    ]
-    body = {'operationName': 'GetModularFeed',
-            'variables': {'debug': False, 'searchParams': params},
-            'query': query}
+    body = _offerup_search_body(query, term, lat, lon)
     try:
         # The warm-up GET (robots.txt, 2.6KB) earns OfferUp's __cf_bm cookie,
         # which the credentialed POST then carries — the browser's handshake
@@ -3277,18 +3284,584 @@ def _offerup_fetch_via_curl(term, lat, lon, force_no_proxy=False):
     return _offerup_tiles_to_items(payload), None
 
 
+# ---------------------------------------------------------------------------
+# OfferUp's shared browser page (2026-11-24).
+#
+# Production Live Console, 2026-11-23 (commit 292673d, Render free tier): OfferUp
+# now refuses /api/graphql to anything that has not run its homepage
+# JavaScript. From Render, the browser-free request AND the lean warm-up
+# (robots.txt, scripts blocked) both got HTTP 403; only a full homepage load in
+# Chromium passed. On 0.1 CPU that load takes ~60s, and the old fallback paid
+# it — after a fresh Chromium launch and a doomed lean attempt — for EVERY
+# term: ~75s a term, ~12 minutes of OfferUp in a 10-term Pro scan.
+#
+# OfferUp requests are already one at a time, process-wide (_paced), so one
+# page can serve all of them at no cost in throughput. It is loaded once, kept
+# warm, and every search term and listing lookup from every user becomes an
+# in-page fetch on it (~1s). Playwright's sync API belongs to the thread that
+# started it, so the page lives on its own thread and callers hand it requests.
+#
+# Lock order stays acyclic: callers hold the OfferUp pace lock while they wait
+# for the page, and the page thread holds a browser slot but NEVER takes a pace
+# lock. While warm it keeps that slot, so between requests it steps aside for
+# any thread waiting on one (_browser_waiters) and shuts itself down after
+# OFFERUP_PAGE_IDLE_SEC without work.
+#
+# Loading, cheapest first, each step remembered by a breaker so a load that
+# OfferUp refused is not paid again for hours:
+#   lean  — robots.txt with scripts blocked (refused from Render since 11-23)
+#   light — the full homepage, then straight to robots.txt on the same origin:
+#           the cookies its JavaScript earned stay, its JS heap does not, which
+#           matters on 512MB. Unproven: if OfferUp wants more than cookies, the
+#           first refusal trips _OU_LIGHT_WALL and the page stays...
+#   full  — ...on the homepage itself.
+# ---------------------------------------------------------------------------
+_OU_CURL_WALL = {'fails': 0, 'until': 0.0, 'what': 'browser-free requests',
+                 'cool_env': 'OFFERUP_CURL_REST_SEC', 'cool_def': 1800,
+                 'then': 'using the shared browser page'}
+_OU_LEAN_WALL = {'fails': 0, 'until': 0.0, 'what': 'the lean warm-up', 'limit': 1,
+                 'cool_env': 'OFFERUP_LEAN_REST_SEC', 'cool_def': 21600,
+                 'then': 'loading the full homepage instead'}
+_OU_LIGHT_WALL = {'fails': 0, 'until': 0.0, 'what': 'the light page', 'limit': 1,
+                  'cool_env': 'OFFERUP_LIGHT_REST_SEC', 'cool_def': 21600,
+                  'then': 'keeping the full homepage open'}
+_OU_PAGE_WALL = {'fails': 0, 'until': 0.0, 'what': 'the shared browser page',
+                 'cool_env': 'OFFERUP_PAGE_REST_SEC', 'cool_def': 1800,
+                 'then': 'falling back to one browser per search'}
+
+_OU_PAGE_FETCH_JS = """
+async ([body, timeoutMs]) => {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch('/api/graphql', {
+      method: 'POST', credentials: 'include', signal: ctl.signal,
+      headers: {'content-type': 'application/json'}, body: body});
+    return {status: res.status, text: await res.text()};
+  } catch (e) {
+    return {status: 0, text: String((e && e.message) || e)};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+"""
+_OU_PAGE_RELOAD_ON = (0, 401, 403)
+
+
+def _offerup_page_enabled():
+    """ON by default. OFFERUP_BROWSER_PAGE=0 restores one browser per search."""
+    return _env_flag('OFFERUP_BROWSER_PAGE', True)
+
+
+def _ou_env_num(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return float(default)
+
+
+def _ou_light_url():
+    return os.getenv('OFFERUP_WARMUP_URL', 'https://offerup.com/robots.txt')
+
+
+class _OfferUpPageDriver(object):
+    """The real Chromium behind _OfferUpPage. Every method runs on the page's own thread."""
+
+    def __init__(self):
+        self._pw = self._browser = self._ctx = self._page = None
+
+    def start(self):
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.launch(**_pw_launch_kwargs('offerup'))
+
+    def load(self, mode):
+        """'lean' = robots.txt with scripts blocked; 'full' = the homepage with its JavaScript."""
+        self._close_ctx()
+        self._ctx = _pw_new_context(self._browser, stealth=True, platform='offerup',
+                                    force_no_proxy=_env_flag('OFFERUP_GRAPHQL_NO_PROXY', True),
+                                    block_scripts=(mode == 'lean'))
+        self._page = self._ctx.new_page()
+        _attach_byte_counter(self._page, 'offerup')
+        url = _ou_light_url() if mode == 'lean' else 'https://offerup.com/'
+        try:
+            self._page.goto(url, wait_until='domcontentloaded',
+                            timeout=int(_ou_env_num('OFFERUP_PAGE_NAV_TIMEOUT_MS', 60000)))
+        except Exception as e:
+            # Not fatal: the cookies are often set before the timeout, and the
+            # first request will say whether they were.
+            print('[offerup page] %s navigation: %s' % (mode, str(e)[:140]), flush=True)
+        self._page.wait_for_timeout(1500 if mode == 'lean' else 3000)
+
+    def lighten(self):
+        """Leave the homepage for a tiny same-origin page, keeping its cookies."""
+        try:
+            self._page.goto(_ou_light_url(), wait_until='domcontentloaded', timeout=40000)
+            return True
+        except Exception as e:
+            print('[offerup page] light navigation: %s' % str(e)[:140], flush=True)
+            return False
+
+    def post(self, body, timeout_ms):
+        return self._page.evaluate(_OU_PAGE_FETCH_JS, [body, int(timeout_ms)])
+
+    def _close_ctx(self):
+        if self._ctx is not None:
+            try:
+                self._ctx.close()
+            except Exception:
+                pass
+        self._ctx = self._page = None
+
+    def close(self):
+        self._close_ctx()
+        for obj, meth in ((self._browser, 'close'), (self._pw, 'stop')):
+            if obj is not None:
+                try:
+                    getattr(obj, meth)()
+                except Exception:
+                    pass
+        self._browser = self._pw = None
+
+
+class _OfferUpPage(object):
+    """
+    One warm OfferUp page on its own thread, serving every caller in turn.
+    See the block comment above. `driver_factory` is swapped in tests.
+    """
+
+    def __init__(self, driver_factory=None):
+        self._factory = driver_factory or _OfferUpPageDriver
+        self._q = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._stop = threading.Event()
+        self._state = {'mode': None, 'loaded_at': 0.0}
+        self.stats = {'starts': 0, 'warmups': 0, 'calls': 0, 'refusals': 0}
+
+    # ---------------------------------------------------------------- callers
+    def call(self, body, timeout=None):
+        """
+        POST `body` (a JSON string) to /api/graphql from the warm page.
+        Returns {'status', 'text', 'warmed_sec'}; status 0 = no answer. Safe to
+        call while holding the OfferUp pace lock: the page thread never takes one.
+        """
+        if _ou_item_wall_open(_OU_PAGE_WALL):
+            return {'status': 0, 'text': 'shared browser page resting after failures',
+                    'warmed_sec': 0.0}
+        ok, why = _ou_browser_ok()
+        if not ok:
+            return {'status': 0, 'text': '%s (%s)' % (_OU_NO_BROWSER, why), 'warmed_sec': 0.0}
+        box = {'ev': threading.Event(), 'res': None}
+        with self._lock:
+            self._q.put((body, box))
+            if self._thread is None:
+                self._stop.clear()
+                self._thread = threading.Thread(target=self._run, name='offerup-page', daemon=True)
+                self._thread.start()
+        wait = _ou_env_num('OFFERUP_PAGE_CALL_TIMEOUT_SEC', 240) if timeout is None else timeout
+        if not box['ev'].wait(wait):
+            box['abandoned'] = True
+            return {'status': 0, 'text': 'timed out waiting for the shared browser page',
+                    'warmed_sec': 0.0}
+        return box['res']
+
+    def is_open(self):
+        """A page thread exists (its browser is running or starting): already paid for."""
+        t = self._thread
+        return t is not None and t.is_alive()
+
+    def health(self):
+        t = self._thread
+        st = self._state
+        out = {'state': 'open' if (t is not None and t.is_alive()) else 'closed',
+               'mode': st.get('mode'), 'warmups': self.stats['warmups'],
+               'calls': self.stats['calls'], 'refusals': self.stats['refusals']}
+        if st.get('mode') and st.get('loaded_at'):
+            out['page_age_min'] = round((time.time() - st['loaded_at']) / 60.0, 1)
+        if _ou_item_wall_open(_OU_PAGE_WALL):
+            out['state'] = 'resting'
+        return out
+
+    def shutdown(self, wait=10.0):
+        """Tests and process exit: close the page at the next idle moment."""
+        self._stop.set()
+        t = self._thread
+        if t is not None:
+            t.join(wait)
+
+    # ------------------------------------------------------------ page thread
+    @staticmethod
+    def _answer(box, res):
+        box['res'] = res
+        box['ev'].set()
+
+    def _fail_all(self, why):
+        """Answer everything queued, and let the next call start a fresh thread."""
+        with self._lock:
+            while True:
+                try:
+                    _, box = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                self._answer(box, {'status': 0, 'text': why, 'warmed_sec': 0.0})
+            if self._thread is threading.current_thread():
+                self._thread = None
+
+    def _run(self):
+        st = self._state = {'mode': None, 'loaded_at': 0.0}
+        with _browser_slot():
+            drv = None
+            try:
+                drv = self._factory()
+                try:
+                    drv.start()
+                except Exception as e:
+                    _ou_item_wall_record(False, 'launch %s' % type(e).__name__, wall=_OU_PAGE_WALL)
+                    self._fail_all('could not start a browser (%s)' % type(e).__name__)
+                    return
+                self.stats['starts'] += 1
+                last = time.time()
+                idle = _ou_env_num('OFFERUP_PAGE_IDLE_SEC', 420)
+                while True:
+                    try:
+                        body, box = self._q.get(timeout=0.5)
+                    except queue.Empty:
+                        with self._lock:
+                            if self._q.empty() and (self._stop.is_set()
+                                                    or time.time() - last >= idle
+                                                    or _browser_waiters() > 0):
+                                self._thread = None
+                                return
+                        continue
+                    if box.get('abandoned'):
+                        continue
+                    try:
+                        res = self._serve(drv, body, st)
+                    except Exception as e:
+                        # The browser itself failed (crashed, killed, unusable).
+                        # Answer everyone; the next call starts a fresh one.
+                        _ou_item_wall_record(False, type(e).__name__, wall=_OU_PAGE_WALL)
+                        self._answer(box, {'status': 0, 'warmed_sec': 0.0,
+                                           'text': 'browser page failed (%s)' % type(e).__name__})
+                        self._fail_all('browser page restarting')
+                        return
+                    self._answer(box, res)
+                    last = time.time()
+            except Exception as e:
+                self._fail_all('browser page failed (%s)' % type(e).__name__)
+            finally:
+                st['mode'] = None
+                if drv is not None:
+                    try:
+                        drv.close()
+                    except Exception:
+                        pass
+                with self._lock:
+                    if self._thread is threading.current_thread():
+                        self._thread = None
+
+    def _load(self, drv):
+        if _env_flag('OFFERUP_LEAN_WARMUP', True) and not _ou_item_wall_open(_OU_LEAN_WALL):
+            drv.load('lean')
+            return 'lean'
+        drv.load('full')
+        if _env_flag('OFFERUP_PAGE_LIGHTEN', True) and not _ou_item_wall_open(_OU_LIGHT_WALL):
+            if drv.lighten():
+                return 'light'
+        return 'full'
+
+    def _post(self, drv, body):
+        try:
+            out = drv.post(body, _ou_env_num('OFFERUP_PAGE_FETCH_TIMEOUT_MS', 30000)) or {}
+            return {'status': int(out.get('status') or 0), 'text': out.get('text') or ''}
+        except Exception as e:
+            # The PAGE failed, not necessarily the browser: reload it next attempt.
+            return {'status': 0, 'text': 'page evaluate failed (%s)' % type(e).__name__}
+
+    def _serve(self, drv, body, st):
+        warmed, res = 0.0, {'status': 0, 'text': ''}
+        max_age = _ou_env_num('OFFERUP_PAGE_MAX_AGE_SEC', 1500)
+        for attempt in range(3):
+            if st['mode'] is None or time.time() - st['loaded_at'] > max_age:
+                t0 = time.time()
+                st['mode'] = self._load(drv)
+                st['loaded_at'] = time.time()
+                warmed += time.time() - t0
+                self.stats['warmups'] += 1
+            res = self._post(drv, body)
+            if res['status'] not in _OU_PAGE_RELOAD_ON:
+                break
+            # Refused: blame how the page was loaded, and load it differently.
+            self.stats['refusals'] += 1
+            mode, st['mode'] = st['mode'], None
+            why = 'HTTP %s' % res['status'] if res['status'] else res['text'][:60]
+            if mode == 'lean':
+                _ou_item_wall_record(False, why, wall=_OU_LEAN_WALL)
+            elif mode == 'light':
+                _ou_item_wall_record(False, why, wall=_OU_LIGHT_WALL)
+            elif attempt >= 1:
+                break            # a freshly loaded homepage was refused too
+        self.stats['calls'] += 1
+        if res['status'] == 200:
+            _ou_item_wall_record(True, wall=_OU_PAGE_WALL)
+        elif res['status'] in _OU_PAGE_RELOAD_ON:
+            # Refused even on a freshly loaded homepage: OfferUp is refusing
+            # this server's browser too. Two such calls in a row and the page
+            # rests, so no caller pays a ~60s reload for nothing.
+            _ou_item_wall_record(False, 'refused after a fresh load (%s)'
+                                 % ('HTTP %s' % res['status'] if res['status']
+                                    else res['text'][:60]), wall=_OU_PAGE_WALL)
+        res['warmed_sec'] = round(warmed, 1)
+        return res
+
+
+_OU_PAGE = _OfferUpPage()
+
+
+# ---------------------------------------------------------------------------
+# Memory guard for OfferUp's browser (2026-11-25 outage).
+#
+# Production, 2026-11-25 16:58:28 UTC: a scan logged "retrying with a full page
+# load" for OfferUp and then NOTHING — no error, no "scan complete". The whole
+# process was killed, and with it the API: every dashboard sat on VERIFYING
+# CLEARANCE (it asked for settings once and never retried) until the service
+# came back ~27 minutes later, and the next OfferUp full load killed it again
+# (~17:24:49). OfferUp's homepage in Chromium does not reliably fit next to
+# the app in a 512MB instance, and the platform kills the whole service when
+# the total goes over.
+#
+# So a browser for OfferUp is launched only when the container can afford one:
+# at least OFFERUP_BROWSER_MIN_FREE_MB (default 400) free. Otherwise OfferUp is
+# skipped for that scan, said once in the console, and the server stays up — a
+# missing marketplace beats a dead API for everyone. Set it to 0 to disable the
+# guard (e.g. on a larger instance where it would never trip anyway).
+# ---------------------------------------------------------------------------
+_CGROUP_ROOT = '/sys/fs/cgroup'
+_OU_NO_BROWSER = 'needs a browser this server cannot afford'
+
+
+def _read_first(path):
+    with open(path, 'r') as f:
+        return f.read().strip()
+
+
+def _stat_value(path, key):
+    try:
+        with open(path, 'r') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == key:
+                    return int(parts[1])
+    except Exception:
+        pass
+    return 0
+
+
+def _proc_tree_rss_mb():
+    """RSS of this process and all its descendants (Linux /proc), or None."""
+    try:
+        me = os.getpid()
+        parent = {}
+        for name in os.listdir('/proc'):
+            if not name.isdigit():
+                continue
+            try:
+                stat = _read_first('/proc/%s/stat' % name)
+                parent[int(name)] = int(stat[stat.rfind(')') + 2:].split()[1])
+            except Exception:
+                continue
+        tree, frontier = {me}, [me]
+        while frontier:
+            p = frontier.pop()
+            for c, pp in parent.items():
+                if pp == p and c not in tree:
+                    tree.add(c)
+                    frontier.append(c)
+        total_kb = 0
+        for pid in tree:
+            total_kb += _stat_value('/proc/%d/status' % pid, 'VmRSS:')
+        return total_kb / 1024.0
+    except Exception:
+        return None
+
+
+def _container_memory_usage_mb():
+    """
+    (limit_mb, used_mb) for this container, or (None, None) when unknowable
+    (local Windows dev). Used = cgroup usage minus reclaimable page cache.
+    Falls back to INSTANCE_MEMORY_MB (512 on Render when no cgroup limit is
+    visible) against this process tree's RSS.
+    """
+    root = _CGROUP_ROOT
+    try:                                                     # cgroup v2
+        raw = _read_first(os.path.join(root, 'memory.max'))
+        limit = None if raw == 'max' else int(raw)
+        cur = int(_read_first(os.path.join(root, 'memory.current')))
+        cur -= _stat_value(os.path.join(root, 'memory.stat'), 'inactive_file')
+        if limit:
+            return limit / 1048576.0, max(0, cur) / 1048576.0
+    except Exception:
+        pass
+    try:                                                     # cgroup v1
+        limit = int(_read_first(os.path.join(root, 'memory', 'memory.limit_in_bytes')))
+        cur = int(_read_first(os.path.join(root, 'memory', 'memory.usage_in_bytes')))
+        cur -= _stat_value(os.path.join(root, 'memory', 'memory.stat'), 'total_inactive_file')
+        if limit < (1 << 60):
+            return limit / 1048576.0, max(0, cur) / 1048576.0
+    except Exception:
+        pass
+    declared = os.getenv('INSTANCE_MEMORY_MB') or ('512' if os.getenv('RENDER') else '')
+    try:
+        limit_mb = float(declared) if declared else None
+    except ValueError:
+        limit_mb = None
+    if not limit_mb:
+        return None, None
+    used = _proc_tree_rss_mb()
+    return (limit_mb, used) if used is not None else (None, None)
+
+
+def _ou_browser_ok():
+    """(ok, detail): may OfferUp launch a browser right now?"""
+    if _OU_PAGE.is_open():
+        return True, ''                     # already running: nothing new to afford
+    need = _ou_env_num('OFFERUP_BROWSER_MIN_FREE_MB', 400)
+    if need <= 0:
+        return True, ''
+    limit, used = _container_memory_usage_mb()
+    if limit is None or used is None:
+        return True, ''                     # cannot tell (local dev): do not block
+    # An explicit size wins over a container that reports more than the plan
+    # actually allows (the platform, not the cgroup, may be what kills us).
+    declared = _ou_env_num('INSTANCE_MEMORY_MB', 0)
+    if declared > 0:
+        limit = min(limit, declared)
+    free = limit - used
+    if free >= need:
+        return True, ''
+    return False, '%d MB free of %d MB; a browser needs about %d' % (free, limit, need)
+
+
+def _offerup_search_body(query, term, lat, lon, limit=None):
+    if limit is None:
+        try:
+            limit = int(os.getenv('OFFERUP_MAX_ROWS_PER_TERM', '30')) or 30
+        except ValueError:
+            limit = 30
+    params = [
+        {'key': 'q', 'value': term},
+        {'key': 'platform', 'value': 'web'},
+        {'key': 'lon', 'value': str(lon)},
+        {'key': 'lat', 'value': str(lat)},
+        {'key': 'limit', 'value': str(limit)},
+    ]
+    return {'operationName': 'GetModularFeed',
+            'variables': {'debug': False, 'searchParams': params},
+            'query': query}
+
+
+def _ou_note_page_warmup(res):
+    """One plain line when a request had to wait for the page to load."""
+    sec = (res or {}).get('warmed_sec') or 0
+    if sec >= 1:
+        _emit("[offerup] opened OfferUp in a browser page (%ds on this server); "
+              "the next searches reuse it" % sec, 'info')
+
+
+def _offerup_search_on_page(query, term, lat, lon):
+    """GetModularFeed through the shared page. Returns (items, err)."""
+    res = _OU_PAGE.call(json.dumps(_offerup_search_body(query, term, lat, lon)))
+    _ou_note_page_warmup(res)
+    if res.get('status') != 200:
+        return None, ('page HTTP %s' % res.get('status') if res.get('status')
+                      else (res.get('text') or 'no answer')[:120])
+    try:
+        payload = json.loads(res.get('text') or '{}')
+    except Exception:
+        return None, 'unparseable graphql response'
+    if payload.get('errors'):
+        return None, 'graphql errors: ' + json.dumps(payload['errors'])[:160]
+    return _offerup_tiles_to_items(payload), None
+
+
+def _ou_curl_refused(err):
+    """
+    Count a failed browser-free request. Refusals (401/403) feed _OU_CURL_WALL;
+    the console hears about it once when the route starts resting, in plain
+    words, not in red on every term as before.
+    """
+    err = str(err or '')
+    if err.startswith('HTTP 401') or err.startswith('HTTP 403'):
+        if _ou_item_wall_record(False, err, wall=_OU_CURL_WALL):
+            _emit("[offerup] OfferUp is refusing browser-free requests from this server — "
+                  "using the shared browser page for the next %s"
+                  % _ou_span(_ou_wall_cooldown(_OU_CURL_WALL)), 'info')
+        else:
+            _emit("[offerup] browser-free request refused (%s) — using the browser page" % err,
+                  'info')
+    else:
+        _emit("[offerup] browser-free request failed (%s) — using the browser page" % err, 'info')
+
+
+def offerup_route_health():
+    """In-memory OfferUp route state for /health. Makes no request."""
+    now = time.time()
+
+    def rest(wall):
+        left = wall['until'] - now
+        return 'resting %s' % _ou_span(int(left) + 59) if left > 0 else 'ok'
+
+    try:
+        ok, why = _ou_browser_ok()
+        memory = 'ok' if ok else 'too little memory for a browser: ' + why
+    except Exception as e:
+        memory = 'unknown (%s)' % type(e).__name__
+    return {
+        'browser_free': rest(_OU_CURL_WALL) if _env_flag('OFFERUP_BROWSERLESS', True) else 'off',
+        'browser_page': _OU_PAGE.health() if _offerup_page_enabled() else 'off',
+        'browser_memory': memory,
+        'listing_lookups': rest(_OU_LISTING_WALL) if offerup_listing_api_enabled() else 'off',
+    }
+
+
 def _offerup_fetch_via_graphql(term, lat, lon, force_no_proxy=False):
-    """Search OfferUp at explicit coordinates. Returns (items, error_or_None)."""
-    # Browser-free first. curl_cffi clears the same gate the browser did for a
-    # fraction of the memory and time, and it is what lets a whole scrape avoid
-    # launching Chromium at all — OfferUp was the last per-term browser. The
-    # browser path below stays as the fallback; OFFERUP_BROWSERLESS=0 forces it,
-    # exactly like Facebook's FB_BROWSERLESS.
-    if _env_flag('OFFERUP_BROWSERLESS', True):
+    """
+    Search OfferUp at explicit coordinates. Returns (items, error_or_None).
+
+    Routes, cheapest first:
+      1. browser-free curl_cffi (OFFERUP_BROWSERLESS) — skipped while OfferUp
+         has been refusing it (_OU_CURL_WALL: 2 refusals -> rest 30 min);
+      2. the shared warm browser page (_OU_PAGE; OFFERUP_BROWSER_PAGE=0 = off);
+      3. one browser per search (the old fallback), which can re-capture a
+         drifted query document — used when the page is off or resting, or
+         its reply says the stored document no longer matches theirs.
+    An error from 2 is returned as is: the caller's HTML fallback runs next.
+    """
+    if _env_flag('OFFERUP_BROWSERLESS', True) and not _ou_item_wall_open(_OU_CURL_WALL):
         items, err = _offerup_fetch_via_curl(term, lat, lon, force_no_proxy=force_no_proxy)
         if not err:
+            _ou_item_wall_record(True, wall=_OU_CURL_WALL)
             return items, None
-        _emit(f"[offerup] browser-free fetch failed ({err}) — falling back to a browser")
+        _ou_curl_refused(err)
+    # Every route below launches Chromium. On 2026-11-25 that killed the whole
+    # 512MB service mid-scan (API included), so it needs the memory first.
+    ok, why = _ou_browser_ok()
+    if not ok:
+        return [], '%s (%s)' % (_OU_NO_BROWSER, why)
+    query = _offerup_query()
+    if query and _offerup_page_enabled():
+        if _ou_item_wall_open(_OU_PAGE_WALL):
+            # Resting because a fresh browser was refused or kept failing: one
+            # browser per search would hit the same wall at ~75s a term.
+            return [], 'shared browser page resting after repeated failures'
+        items, err = _offerup_search_on_page(query, term, lat, lon)
+        if not err:
+            return items, None
+        if not err.startswith('graphql errors'):
+            return [], 'browser page: ' + err
+        _emit("[offerup] stored search document no longer matches OfferUp's — "
+              "re-capturing it", 'info')
     return _offerup_fetch_via_graphql_browser(term, lat, lon, force_no_proxy=force_no_proxy)
 
 
@@ -3311,13 +3884,18 @@ def _offerup_fetch_via_graphql_browser(term, lat, lon, force_no_proxy=False):
             # intercepting the request OfferUp's own JS issues, and lean mode
             # does not load that JS. No document -> go straight to the full path,
             # which can self-heal.
-            if query and _env_flag('OFFERUP_LEAN_WARMUP', True):
+            if (query and _env_flag('OFFERUP_LEAN_WARMUP', True)
+                    and not _ou_item_wall_open(_OU_LEAN_WALL)):
                 items, err = _offerup_lean_attempt(browser, query, term, lat, lon,
                                                    force_no_proxy)
                 if not err:
                     return items, None
+                if '403' in err or '401' in err:
+                    # Refused, not broken: skip this step for hours (shared with
+                    # the browser page's loader) instead of paying it every term.
+                    _ou_item_wall_record(False, err, wall=_OU_LEAN_WALL)
                 _emit(f"[offerup] lean warm-up failed ({err}) — "
-                      "retrying with a full page load")
+                      "retrying with a full page load", 'info')
 
             ctx = _pw_new_context(browser, stealth=True, platform='offerup',
                                   force_no_proxy=force_no_proxy)
@@ -4765,26 +5343,46 @@ def _ou_item_wall_open(wall=None):
 
 
 def _ou_item_wall_record(ok, why='', wall=None):
+    """
+    Count one outcome against a breaker. Returns True only on the call that
+    OPENS it, so a caller can tell the user once instead of on every refusal.
+    A wall may carry its own 'limit' (refusals in a row before it opens) and
+    'then' (what happens instead, for the log line).
+    """
     wall = _OU_ITEM_WALL if wall is None else wall
     with _OU_ITEM_WALL_LOCK:
         if ok:
             wall.update(fails=0, until=0.0)
-            return
+            return False
         wall['fails'] += 1
         cool_def = wall.get('cool_def', 21600)
         try:
-            limit = max(1, int(os.getenv('OFFERUP_ITEM_WALL_FAILS', '2')))
+            limit = max(1, int(wall.get('limit') or os.getenv('OFFERUP_ITEM_WALL_FAILS', '2')))
             cool = max(60, int(os.getenv(wall.get('cool_env', 'OFFERUP_ITEM_WALL_COOLDOWN_SEC'),
                                          str(cool_def))))
         except ValueError:
             limit, cool = 2, cool_def
         if wall['fails'] >= limit and time.time() >= wall['until']:
             wall['until'] = time.time() + cool
-            print('[offerup] %s refused %d times in a row (%s) - not requesting '
-                  'them again for %s; descriptions fall back to titles'
-                  % (wall.get('what', 'item pages'), wall['fails'], why,
-                     '%dh' % (cool // 3600) if cool >= 3600 else '%dmin' % (cool // 60)),
+            print('[offerup] %s refused %d time%s in a row (%s) - not trying '
+                  'again for %s; %s'
+                  % (wall.get('what', 'item pages'), wall['fails'],
+                     '' if wall['fails'] == 1 else 's', why, _ou_span(cool),
+                     wall.get('then', 'descriptions fall back to titles')),
                   flush=True)
+            return True
+        return False
+
+
+def _ou_span(sec):
+    return '%dh' % (sec // 3600) if sec >= 3600 else '%dmin' % max(1, sec // 60)
+
+
+def _ou_wall_cooldown(wall):
+    try:
+        return max(60, int(os.getenv(wall.get('cool_env', ''), str(wall.get('cool_def', 21600)))))
+    except ValueError:
+        return wall.get('cool_def', 21600)
 
 
 # ---------------------------------------------------------------------------
@@ -4880,7 +5478,7 @@ def _offerup_listing_via_graphql(listing_id):
     try:
         from curl_cffi import requests as cffi
     except ImportError:
-        return False, None, None
+        cffi = None
 
     # The search's connection: direct unless OFFERUP_GRAPHQL_NO_PROXY=0, since a
     # TLS-terminating proxy breaks this API (see scrape_offerup_for_user).
@@ -4902,29 +5500,46 @@ def _offerup_listing_via_graphql(listing_id):
     # antibot counts requests, not request types, so a lookup takes its turn
     # instead of adding to the rate. The cache is re-checked once the lock is
     # held, so users queued behind each other for one listing pay for it once.
+    #
+    # Two routes, as for the search: browser-free first (skipped while OfferUp
+    # is refusing it, _OU_CURL_WALL), then the shared browser page, which is
+    # the same request offerup.com itself makes when a visitor clicks a listing.
+    status, text = 0, ''
     with _paced('offerup', cached=lambda: _ou_detail_cache_get(listing_id)) as slot:
         if slot['hit'] is not None:
             return True, slot['hit'][0], slot['hit'][1]
-        try:
-            s, _ = _offerup_curl_session(cffi, impersonate, proxies, timeout)
-            r = s.post('https://offerup.com/api/graphql', json=body, proxies=proxies,
-                       timeout=timeout,
-                       headers={'content-type': 'application/json', 'accept': '*/*',
-                                'origin': 'https://offerup.com', 'referer': 'https://offerup.com/'})
-            _record_bytes('offerup', len(r.content or b''))
-        except Exception as e:
-            _offerup_drop_curl_session()
-            _ou_item_wall_record(False, type(e).__name__, wall=_OU_LISTING_WALL)
-            return False, None, None
+        if (cffi is not None and _env_flag('OFFERUP_BROWSERLESS', True)
+                and not _ou_item_wall_open(_OU_CURL_WALL)):
+            try:
+                s, _ = _offerup_curl_session(cffi, impersonate, proxies, timeout)
+                r = s.post('https://offerup.com/api/graphql', json=body, proxies=proxies,
+                           timeout=timeout,
+                           headers={'content-type': 'application/json', 'accept': '*/*',
+                                    'origin': 'https://offerup.com', 'referer': 'https://offerup.com/'})
+                _record_bytes('offerup', len(r.content or b''))
+                status, text = r.status_code, (r.text or '')
+            except Exception as e:
+                status, text = 0, type(e).__name__
+            if status == 200:
+                _ou_item_wall_record(True, wall=_OU_CURL_WALL)
+            else:
+                # As on the search: a refused session is likely flagged, so the
+                # next request (search or lookup) re-warms from scratch.
+                _offerup_drop_curl_session()
+                if status in (401, 403):
+                    _ou_curl_refused('HTTP %s' % status)
+        if (status != 200 and _offerup_page_enabled()
+                and not _ou_item_wall_open(_OU_PAGE_WALL)):
+            res = _OU_PAGE.call(json.dumps(body))
+            _ou_note_page_warmup(res)
+            status, text = res.get('status') or 0, res.get('text') or ''
 
-    if r.status_code != 200:
-        # As on the search: a refused session is likely flagged, so the next
-        # request (search or lookup) re-warms from scratch.
-        _offerup_drop_curl_session()
-        _ou_item_wall_record(False, 'HTTP %s' % r.status_code, wall=_OU_LISTING_WALL)
+    if status != 200:
+        _ou_item_wall_record(False, 'HTTP %s' % status if status else (text[:60] or 'no answer'),
+                             wall=_OU_LISTING_WALL)
         return False, None, None
     try:
-        payload = json.loads(r.text or '{}')
+        payload = json.loads(text or '{}')
         listing = (payload.get('data') or {}).get('listing')
     except Exception:
         _ou_item_wall_record(False, 'unparseable reply', wall=_OU_LISTING_WALL)
@@ -7481,6 +8096,7 @@ def scrape_offerup_for_user(user_id, zip_code, search_radius, search_terms, excl
     skipped_desc = 0
     deferred_desc = 0
     ou_lookups = 0
+    ou_no_browser = None
     try:
         ou_lookup_cap = max(0, int(os.getenv('OFFERUP_DESC_LOOKUPS_PER_SCAN', '10')))
     except ValueError:
@@ -7569,6 +8185,13 @@ def scrape_offerup_for_user(user_id, zip_code, search_radius, search_terms, excl
                                     force_no_proxy=_env_flag('OFFERUP_GRAPHQL_NO_PROXY', True))
                                 if not gql_err and gql_items:
                                     search_cache.put(ou_key, gql_items)
+                    if gql_err and gql_err.startswith(_OU_NO_BROWSER):
+                        # Browser-free was refused and the server cannot afford
+                        # the browser OfferUp now insists on. The HTML fallback
+                        # below is ALSO a browser, and nothing changes between
+                        # terms, so stop OfferUp for this scan; said once below.
+                        ou_no_browser = gql_err
+                        break
                     if gql_err:
                         _emit(f"[offerup] graphql failed ({gql_err}) — falling back to HTML")
                         gql_items = None
@@ -7592,6 +8215,10 @@ def scrape_offerup_for_user(user_id, zip_code, search_radius, search_terms, excl
                     # path exists to remove, so stop here with no rows.
                     html = ''
                 else:
+                    _ok_mem, _why_mem = _ou_browser_ok()
+                    if not _ok_mem:
+                        ou_no_browser = '%s (%s)' % (_OU_NO_BROWSER, _why_mem)
+                        break
                     while attempt < max(1, stealth_tries):
                         attempt += 1
                         with _paced('offerup'):
@@ -7835,6 +8462,14 @@ def scrape_offerup_for_user(user_id, zip_code, search_radius, search_terms, excl
                 f"OfferUp unavailable: {e.__class__.__name__}: {detail}.",
                 "error"
             )
+    if ou_no_browser and log_callback:
+        # Red on purpose: a whole marketplace was skipped, and the user must be
+        # able to tell that apart from "nothing new on OfferUp".
+        detail = ou_no_browser[len(_OU_NO_BROWSER):].strip(' ()') or 'not enough memory'
+        log_callback(user_id,
+                     "OfferUp not scanned: OfferUp now only answers a full web browser, and "
+                     "this server is too short on memory to run one safely (%s). Your other "
+                     "marketplaces are unaffected." % detail, 'error')
     if desc_missing and not (offerup_listing_api_enabled() or offerup_item_pages_enabled()):
         # Both routes switched off on purpose (OFFERUP_LISTING_API=0), so it is
         # said once per scan in plain words rather than in red as if it broke.
