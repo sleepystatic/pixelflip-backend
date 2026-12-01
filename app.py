@@ -546,8 +546,15 @@ def _description_scan_enabled():
     listing-details lookup (_offerup_listing_via_graphql), which is proven
     against OfferUp's own page but not yet from Render. Switching this on is
     Bryan's call.
+
+    2026-12-01: ON by default. Bryan's "switch it on" (2026-11-23) only went
+    into render.yaml, whose values never reach the live service because the
+    Blueprint has never been applied, so his own Pro account still saw the
+    toggle locked. DESCRIPTION_SCAN_ENABLED=0 on Render now switches it off;
+    /health -> checks.description_scan shows which way it is.
     """
-    return _env_flag_true('DESCRIPTION_SCAN_ENABLED')
+    raw = (os.getenv('DESCRIPTION_SCAN_ENABLED') or '').strip().lower()
+    return raw in ('1', 'true', 'yes', 'on') if raw else True
 
 
 def _plan_limits(tier):
@@ -2283,9 +2290,11 @@ def _checkout_capacity_block(user_id):
         print(f"[capacity] checkout paused for {str(user_id)[:8]}: "
               f"{running}/{cap} spots subscribed", flush=True)
         return {
+            # No waitlist any more (removed from the landing site 2026-12-01),
+            # so point at a person rather than a form that no longer exists.
             "error": (f"PixelFlip is full right now: all {cap} spots are taken, so new "
-                      "subscriptions are paused. Join the waitlist at pixelflip.app to "
-                      "hear when a spot opens."),
+                      "subscriptions are paused. Email support@pixelflip.app and "
+                      "we'll tell you when a spot opens."),
             "code": "at_capacity", "active": running, "cap": cap,
         }
     except Exception as e:
@@ -3980,6 +3989,10 @@ def health_check():
         # down must not also make the health check slow (Render times it out).
         if status["checks"].get("database") == "ok":
             status["checks"]["mercari_token"] = _cached_mercari_token_health()
+        # The Pro description toggle's master switch, as THIS process sees it.
+        # Added 2026-12-01: the switch lived only in render.yaml, which never
+        # reached the live service, and nothing outside could tell.
+        status["checks"]["description_scan"] = 'on' if _description_scan_enabled() else 'off'
         # Which OfferUp route is carrying the searches (browser-free, or the
         # shared browser page), read from memory — no request is made. Added
         # 2026-11-24 so a deploy can be checked from outside: the free tier

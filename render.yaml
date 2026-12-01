@@ -129,6 +129,10 @@ services:
       # unavailable" line, or "[offerup] listing-detail lookups refused" in the
       # logs, means OfferUp refuses this server; then set OFFERUP_LISTING_API=0
       # (OfferUp falls back to titles, said as plain info; the rest unaffected).
+      # 2026-12-01: the code now defaults this ON, because this file has never
+      # been applied to the live service and the toggle stayed locked for Pro.
+      # The line below is kept for clarity; "0" on Render is the off switch.
+      # /health -> checks.description_scan shows the live value.
       - key: DESCRIPTION_SCAN_ENABLED
         value: "1"
       # OfferUp (2026-11-24): from Render it refuses browser-free requests and

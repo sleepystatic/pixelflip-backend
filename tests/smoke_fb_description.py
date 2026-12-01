@@ -209,7 +209,8 @@ t.eq(len(item_navs()), 0, 'D: title-excluded -> ZERO navigations (dropped in pas
 
 t.section('5. Master switch')
 os.environ.pop('DESCRIPTION_SCAN_ENABLED', None)
-t.eq(S._description_scan_enabled(), False, 'master switch defaults OFF')
+# Default ON since 2026-12-01: the render.yaml value never reached production.
+t.eq(S._description_scan_enabled(), True, 'master switch defaults ON')
 os.environ['DESCRIPTION_SCAN_ENABLED'] = '1'
 t.eq(S._description_scan_enabled(), True, "honours '1'")
 os.environ['DESCRIPTION_SCAN_ENABLED'] = '0'

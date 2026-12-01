@@ -126,6 +126,18 @@ t.eq(body['checks'].get('gunicorn_preload'), False, 'not preloaded when import a
 t.ok('billing' in body['checks'] and 'config_warnings' in body['checks'], 'billing + config warnings present')
 t.eq(body['checks'].get('mercari_token', {}).get('state'), 'ok', 'Mercari token state present')
 t.eq(r.status_code, 200, 'status code still keyed on the database only')
+# 2026-12-01: the switch lived only in render.yaml, which never reached the live
+# service, and nothing outside could see it. Unset is now ON.
+_desc_was = os.environ.pop('DESCRIPTION_SCAN_ENABLED', None)
+t.eq(client.get('/health').get_json()['checks'].get('description_scan'), 'on',
+     'description scanning reported ON with the switch unset (the live case)')
+os.environ['DESCRIPTION_SCAN_ENABLED'] = '0'
+t.eq(client.get('/health').get_json()['checks'].get('description_scan'), 'off',
+     '...and OFF once switched off on Render')
+if _desc_was is None:
+    os.environ.pop('DESCRIPTION_SCAN_ENABLED', None)
+else:
+    os.environ['DESCRIPTION_SCAN_ENABLED'] = _desc_was
 
 real_pid = A._IMPORT_PID
 A._IMPORT_PID = os.getpid() + 1          # as if imported in a preloading master

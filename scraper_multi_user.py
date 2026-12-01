@@ -1316,8 +1316,14 @@ def _description_scan_enabled():
     being turned off, or one edited directly in the database, would otherwise
     still buy a fetch-per-listing at scrape time. Same defensive reasoning as
     the Pro clamp it sits next to.
+
+    ON by default since 2026-12-01. Bryan switched the feature on 2026-11-23,
+    but only through DESCRIPTION_SCAN_ENABLED=1 in render.yaml, and the
+    Blueprint has never been applied to the live service, so the value never
+    reached production: Pro accounts saw the toggle locked. The decision now
+    lives here; DESCRIPTION_SCAN_ENABLED=0 on Render is the off switch.
     """
-    return _env_flag('DESCRIPTION_SCAN_ENABLED', False)
+    return _env_flag('DESCRIPTION_SCAN_ENABLED', True)
 
 
 
@@ -3632,10 +3638,17 @@ _OU_PAGE = _OfferUpPage()
 # the total goes over.
 #
 # So a browser for OfferUp is launched only when the container can afford one:
-# at least OFFERUP_BROWSER_MIN_FREE_MB (default 400) free. Otherwise OfferUp is
+# at least OFFERUP_BROWSER_MIN_FREE_MB (default 450) free. Otherwise OfferUp is
 # skipped for that scan, said once in the console, and the server stays up — a
 # missing marketplace beats a dead API for everyone. Set it to 0 to disable the
 # guard (e.g. on a larger instance where it would never trip anyway).
+#
+# Why 450, not the original 400 (2026-12-01): the first live reading after the
+# deploy was "393 MB free of 512 MB" with the app idle, 7 MB from letting a
+# browser through. The app sits leaner just after a restart, which is exactly
+# when the first scan runs, so 400 could have re-armed the crash loop. At 450 a
+# 512 MB box never qualifies (the app alone is well over 62 MB); a 2 GB one
+# always does.
 # ---------------------------------------------------------------------------
 _CGROUP_ROOT = '/sys/fs/cgroup'
 _OU_NO_BROWSER = 'needs a browser this server cannot afford'
@@ -3726,7 +3739,7 @@ def _ou_browser_ok():
     """(ok, detail): may OfferUp launch a browser right now?"""
     if _OU_PAGE.is_open():
         return True, ''                     # already running: nothing new to afford
-    need = _ou_env_num('OFFERUP_BROWSER_MIN_FREE_MB', 400)
+    need = _ou_env_num('OFFERUP_BROWSER_MIN_FREE_MB', 450)
     if need <= 0:
         return True, ''
     limit, used = _container_memory_usage_mb()

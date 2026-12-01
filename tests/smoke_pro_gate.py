@@ -23,12 +23,20 @@ t = Suite('pro-gate-and-haystacks')
 t.section('1. GATE ONE — what the API offers and stores (app._plan_limits)')
 import app as A
 
-for flag in ('1', '0'):
-    os.environ['DESCRIPTION_SCAN_ENABLED'] = flag
+for flag in ('1', '0', None):
+    # None = unset, as on the live service (render.yaml never applied): ON.
+    if flag is None:
+        os.environ.pop('DESCRIPTION_SCAN_ENABLED', None)
+    else:
+        os.environ['DESCRIPTION_SCAN_ENABLED'] = flag
     for tier in ('pro', 'basic', 'inactive', None, 'PRO'):
         allowed = A._plan_limits(tier).get('description_scan_allowed')
-        expect = (flag == '1' and (tier or '').strip().lower() == 'pro')
-        t.eq(bool(allowed), expect, 'master=%s tier=%r -> allowed' % (flag, tier))
+        expect = (flag != '0' and (tier or '').strip().lower() == 'pro')
+        t.eq(bool(allowed), expect, 'master=%s tier=%r -> allowed' % (flag or 'unset', tier))
+for flag, expect in (('false', False), ('off', False), ('no', False), ('', True), ('  ', True)):
+    os.environ['DESCRIPTION_SCAN_ENABLED'] = flag
+    t.eq(A._description_scan_enabled(), expect, 'app master %r -> %s' % (flag, expect))
+    t.eq(S._description_scan_enabled(), expect, '...and the scraper agrees')
 
 # The settings route's clamp is: if not allowed -> want_desc = False.
 os.environ['DESCRIPTION_SCAN_ENABLED'] = '1'
@@ -83,8 +91,13 @@ for label, r, flag, expect in [
     ('inactive + column True',       row(plan_tier=None, is_pro=False),       '1', False),
     ('pro + column False',           row(scan_description=False),            '1', False),
     ('pro + column True, master OFF', row(),                                 '0', False),
+    ('pro + column True, master UNSET', row(),                               None, True),
+    ('BASIC + column True, master UNSET', row(plan_tier='basic', is_pro=False), None, False),
 ]:
-    os.environ['DESCRIPTION_SCAN_ENABLED'] = flag
+    if flag is None:
+        os.environ.pop('DESCRIPTION_SCAN_ENABLED', None)
+    else:
+        os.environ['DESCRIPTION_SCAN_ENABLED'] = flag
     S.get_db_connection = lambda rr=r: FakeConn([rr])
     try:
         users = S.get_active_users()
