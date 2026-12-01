@@ -3643,10 +3643,9 @@ _OU_PAGE = _OfferUpPage()
 # missing marketplace beats a dead API for everyone. Set it to 0 to disable the
 # guard (e.g. on a larger instance where it would never trip anyway).
 #
-# Why 450, not the original 400 (2026-12-01): the first live reading after the
-# deploy was "393 MB free of 512 MB" with the app idle, 7 MB from letting a
-# browser through. The app sits leaner just after a restart, which is exactly
-# when the first scan runs, so 400 could have re-armed the crash loop. At 450 a
+# Why 450, not the original 400 (2026-12-01): live readings swing by over
+# 100 MB (273 MB free a minute after a boot, 393 MB free after a day idle), so
+# 400 left a 7 MB margin at the quiet end, which is no margin at all. At 450 a
 # 512 MB box never qualifies (the app alone is well over 62 MB); a 2 GB one
 # always does.
 # ---------------------------------------------------------------------------

@@ -495,10 +495,10 @@ os.environ.pop('OFFERUP_BROWSER_MIN_FREE_MB', None)
 S._OU_PAGE = new_page()
 ok, why = S._ou_browser_ok()
 t.ok(not ok and '262 MB free of 512 MB' in why, 'free tier, app at 250MB -> NO browser (%s)' % why)
-# 2026-12-01: live /health read "393 MB free of 512 MB" at idle, 7 MB under the
-# old 400 MB bar. A leaner app (just after a restart, when the first scan runs)
-# must still never get a browser on a 512 MB box.
-for used, label in ((119.0, 'the live idle reading'), (100.0, 'a lean app just after a restart'),
+# 2026-12-01: live /health read "393 MB free of 512 MB" after a day idle (7 MB
+# under the old 400 MB bar) and 273 MB free a minute after a boot. Readings
+# swing that much, so an app leaner still must never get a browser on 512 MB.
+for used, label in ((119.0, 'the live idle reading'), (100.0, 'an app leaner than that reading'),
                     (70.0, 'an implausibly lean app')):
     MEM['v'] = (512.0, used)
     ok, why = S._ou_browser_ok()
