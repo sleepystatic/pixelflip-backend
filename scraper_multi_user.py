@@ -3738,7 +3738,17 @@ def _ou_browser_ok():
     """(ok, detail): may OfferUp launch a browser right now?"""
     if _OU_PAGE.is_open():
         return True, ''                     # already running: nothing new to afford
-    need = _ou_env_num('OFFERUP_BROWSER_MIN_FREE_MB', 450)
+    return _browser_memory_ok('OFFERUP_BROWSER_MIN_FREE_MB', 450)
+
+
+def _browser_memory_ok(env_name, default_mb):
+    """
+    (ok, detail): is there room for a browser that needs `env_name` MB free?
+
+    Shared by every guarded launcher: OfferUp above, Facebook's fallbacks
+    (_fb_browser_ok). 0 switches a guard off.
+    """
+    need = _ou_env_num(env_name, default_mb)
     if need <= 0:
         return True, ''
     limit, used = _container_memory_usage_mb()
@@ -7152,6 +7162,16 @@ def _fb_fetch_description(session, link, log_callback=None, user_id=None, debug=
     if not html:
         try:
             html = session.fetch(_fb_item_url(listing_id))
+        except _NoBrowserMemory as e:
+            # No browser launched (see _fb_browser_ok). Same outcome as a
+            # blocked page: this listing's keywords fall back to its title.
+            if debug and log_callback:
+                log_callback(user_id,
+                             "Facebook description: item %s needed a web browser, and "
+                             "this server is too short on memory to run one safely "
+                             "(%s) — keyword filters fell back to the title for it."
+                             % (listing_id, e), 'info')
+            return None
         except Exception as e:
             _emit("[facebook desc] %s: fetch failed: %s: %s"
                   % (listing_id, type(e).__name__, str(e)[:120]))
@@ -7377,6 +7397,62 @@ def _fb_browserless_fetch(url, label='', log_callback=None, user_id=None, debug=
     return html, False
 
 
+# ---------------------------------------------------------------------------
+# Facebook's browser fallbacks need the memory first (2026-12-02).
+#
+# Facebook is browser-free in steady state, but when two exits return no
+# listing JSON for a term the scrape falls back to Chromium: the lean session
+# (scripts blocked; 206 MB peak, measured 2026-08-12), and if that is blocked
+# too, ONE full page render (the old DOM path; 455 MB peak, same measurement).
+# Item pages for description scanning fall back to the same lean session.
+#
+# Production, 2026-12-01 23:23 to 12-02 04:47 UTC, 512 MB free tier: the lean
+# browser ran in 20 of 57 scans and rescued 20 terms; the full render ran twice
+# and found nothing either time, and during the 04:46 one /health read 99 MB
+# free of 512. Same failure class as the 2026-11-25 outage, when one OfferUp
+# browser took the whole service, API included, down mid-scan.
+#
+# So every Facebook launch checks free memory first, like OfferUp's guard:
+#   FB_BROWSER_MIN_FREE_MB      default 260: the lean session's 206 MB plus
+#       ~50 MB for the app's own growth while it runs. A 512 MB box usually
+#       passes (idle readings 273-393 MB free), so it can still rescue a term.
+#   FB_FULL_RENDER_MIN_FREE_MB  default 500: the full render's 455 MB plus the
+#       same margin. A 512 MB box never qualifies; a 2 GB one always does.
+# 0 switches either off. A refused term is skipped for that scan with one red
+# line and tried again next scan; a refused item page falls back to the title,
+# like any other missing description.
+# ---------------------------------------------------------------------------
+class _NoBrowserMemory(RuntimeError):
+    """Raised instead of launching a browser the container cannot afford."""
+
+
+def _fb_browser_ok(full_render=False):
+    """(ok, detail): may Facebook launch this kind of browser right now?"""
+    if full_render:
+        return _browser_memory_ok('FB_FULL_RENDER_MIN_FREE_MB', 500)
+    return _browser_memory_ok('FB_BROWSER_MIN_FREE_MB', 260)
+
+
+def facebook_browser_health():
+    """Facebook's browser-fallback memory state for /health. Makes no request."""
+    out = {}
+    for key, full in (('browser_memory', False), ('full_render_memory', True)):
+        try:
+            ok, why = _fb_browser_ok(full_render=full)
+            out[key] = 'ok' if ok else 'too little memory: ' + why
+        except Exception as e:
+            out[key] = 'unknown (%s)' % type(e).__name__
+    return out
+
+
+def _fb_no_browser_line(term, detail):
+    """The one red line for a term Facebook would only answer in a browser."""
+    return ("Facebook '%s' not scanned this time: it needed a web browser, and this "
+            "server is too short on memory to run one safely (%s). It will be tried "
+            "again next scan. Your other terms and marketplaces are unaffected."
+            % (term, detail))
+
+
 class _FbLeanSession:
     """
     One browser and one context, reused across every term in a user's scrape.
@@ -7413,6 +7489,11 @@ class _FbLeanSession:
         self._slot = _browser_slot()
         self._slot.__enter__()
         try:
+            # Read with the slot held, so no other browser of ours is mid-launch.
+            # A refusal goes through the except below, which gives the slot back.
+            ok, why = _fb_browser_ok()
+            if not ok:
+                raise _NoBrowserMemory(why)
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.launch(**_pw_launch_kwargs('facebook'))
             storage_state, plain_cookies = _fb_cookie_config()
@@ -7447,6 +7528,8 @@ class _FbLeanSession:
             try:
                 self._ensure()
                 html = self._fetch_once(url)
+            except _NoBrowserMemory:
+                raise                         # a retry would only read the same memory
             except Exception as e:
                 _emit(f"[facebook lean] fetch failed: {type(e).__name__}: {e}")
                 html = ''
@@ -7553,6 +7636,9 @@ def _fb_fetch_with_playwright(url, proxy_override=None, lean=False):
     Left unhandled this cost Facebook entirely on the first scrape after every
     backend restart, and reported it as a block, which sent debugging toward
     proxies and selectors instead of process startup.
+
+    A _NoBrowserMemory from _fb_fetch_once is NOT retried here: it propagates,
+    because no relaunch can make the memory appear.
     """
     try:
         attempts = max(1, int(os.getenv('FB_FETCH_ATTEMPTS', '2')))
@@ -7581,7 +7667,13 @@ def _fb_fetch_once(url, proxy_override=None, lean=False):
 
     `lean` blocks JS and skips every step that only exists to drive it. See
     _fb_collect_from_json.
+
+    Raises _NoBrowserMemory instead of launching when the container cannot
+    afford this browser (a full render needs far more than a lean one).
     """
+    ok, why = _fb_browser_ok(full_render=not lean)
+    if not ok:
+        raise _NoBrowserMemory(why)
     try:
         from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     except ImportError as e:
@@ -7860,31 +7952,40 @@ def scrape_facebook_for_user(user_id, zip_code, search_radius, search_terms, exc
                                         else "fetched without a browser"),
                                      'info')
                 else:
-                    html = session.fetch(url) if session else _fb_fetch_with_playwright(url)
-                    rotated = None
-                    if _fb_html_is_blocked(html, lean=lean):
-                        # A block is usually the exit IP, not the page. Retry once on a
-                        # fresh sticky session before calling it a failure — this is the
-                        # difference between an intermittently broken platform and a
-                        # reliable one.
-                        rotated = _rotate_sticky_session(os.getenv('FB_PROXY_URL'))
-                        if rotated:
-                            if log_callback:
-                                log_callback(
-                                    user_id,
-                                    f"Facebook '{term}': nothing rendered on this exit IP — "
-                                    "retrying once on a fresh proxy session.",
-                                    'info',
-                                )
-                            if session:
-                                # Rebuild the shared browser on the new exit IP. Every
-                                # later term in this scrape then reuses it, so a
-                                # rotation costs one relaunch, not one per term.
-                                session.rotate(rotated)
-                                html = session.fetch(url)
-                            else:
-                                html = _fb_fetch_with_playwright(url, proxy_override=rotated)
+                    try:
+                        html = session.fetch(url) if session else _fb_fetch_with_playwright(url)
+                        rotated = None
+                        if _fb_html_is_blocked(html, lean=lean):
+                            # A block is usually the exit IP, not the page. Retry once on a
+                            # fresh sticky session before calling it a failure — this is the
+                            # difference between an intermittently broken platform and a
+                            # reliable one.
+                            rotated = _rotate_sticky_session(os.getenv('FB_PROXY_URL'))
+                            if rotated:
+                                if log_callback:
+                                    log_callback(
+                                        user_id,
+                                        f"Facebook '{term}': nothing rendered on this exit IP — "
+                                        "retrying once on a fresh proxy session.",
+                                        'info',
+                                    )
+                                if session:
+                                    # Rebuild the shared browser on the new exit IP. Every
+                                    # later term in this scrape then reuses it, so a
+                                    # rotation costs one relaunch, not one per term.
+                                    session.rotate(rotated)
+                                    html = session.fetch(url)
+                                else:
+                                    html = _fb_fetch_with_playwright(url, proxy_override=rotated)
+                    except _NoBrowserMemory as e:
+                        # Red, once per term: this term was NOT scanned on Facebook,
+                        # and the user must be able to tell that from "nothing new".
+                        # No browser was launched (see _fb_browser_ok).
+                        if log_callback:
+                            log_callback(user_id, _fb_no_browser_line(term, e), 'error')
+                        continue
 
+                    lean_this_term = lean
                     if lean and _fb_html_is_blocked(html, lean=True) and lean_fallback:
                         # Two exits produced no listing JSON. Before reporting a failure,
                         # spend one full render: it is the only way to tell "Facebook
@@ -7892,18 +7993,27 @@ def scrape_facebook_for_user(user_id, zip_code, search_radius, search_terms, exc
                         # results" (not). Costs ~1.6MB, so it must stay the exception —
                         # if this fires routinely, the lean parser needs updating, not
                         # more retries.
-                        _emit("[facebook] lean fetch found no listing JSON — "
-                              "falling back to a full render once")
                         # Close the lean browser FIRST: the full render launches
                         # its own, and two on one box (~206MB + ~455MB) is the OOM
                         # this whole budget exists to prevent. The session reopens
                         # lazily if a later term needs it.
                         if session:
                             session.close()
-                        html = _fb_fetch_with_playwright(url, proxy_override=rotated)
-                        lean_this_term = False
-                    else:
-                        lean_this_term = lean
+                        # Only with the memory for it: this render is a diagnosis,
+                        # and it found nothing both times it ran in production. The
+                        # term is reported below either way.
+                        ok, why = _fb_browser_ok(full_render=True)
+                        if ok:
+                            _emit("[facebook] lean fetch found no listing JSON — "
+                                  "falling back to a full render once")
+                            try:
+                                html = _fb_fetch_with_playwright(url, proxy_override=rotated)
+                                lean_this_term = False
+                            except _NoBrowserMemory as e:   # memory went since the check
+                                ok, why = False, str(e)
+                        if not ok:
+                            _emit("[facebook] lean fetch found no listing JSON — skipped "
+                                  "the one-off full render (%s)" % why, 'info')
 
                 if fb_rows is None and _fb_html_is_blocked(html, lean=lean_this_term):
                     if log_callback:

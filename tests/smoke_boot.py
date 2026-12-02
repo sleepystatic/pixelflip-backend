@@ -125,6 +125,9 @@ t.ok(body['version'].get('server') not in (None, ''), 'server software reported'
 t.eq(body['checks'].get('gunicorn_preload'), False, 'not preloaded when import and serving pid match')
 t.ok('billing' in body['checks'] and 'config_warnings' in body['checks'], 'billing + config warnings present')
 t.eq(body['checks'].get('mercari_token', {}).get('state'), 'ok', 'Mercari token state present')
+# 2026-12-02: a Facebook full render took the 512 MB box to 99 MB free mid-scan.
+t.eq(sorted(body['checks'].get('facebook') or {}), ['browser_memory', 'full_render_memory'],
+     "Facebook's browser-fallback memory state present")
 t.eq(r.status_code, 200, 'status code still keyed on the database only')
 # 2026-12-01: the switch lived only in render.yaml, which never reached the live
 # service, and nothing outside could see it. Unset is now ON.

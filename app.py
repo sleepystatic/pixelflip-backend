@@ -4002,6 +4002,14 @@ def health_check():
             status["checks"]["offerup"] = offerup_route_health()
         except Exception as e:
             status["checks"]["offerup"] = {'error': type(e).__name__}
+        # Whether Facebook's browser fallbacks (lean session / one-off full
+        # render) could launch right now. Added 2026-12-02, when a full render
+        # took the 512 MB box down to 99 MB free mid-scan.
+        try:
+            from scraper_multi_user import facebook_browser_health
+            status["checks"]["facebook"] = facebook_browser_health()
+        except Exception as e:
+            status["checks"]["facebook"] = {'error': type(e).__name__}
     except Exception as e:
         status["checks"]["version_error"] = type(e).__name__
 
