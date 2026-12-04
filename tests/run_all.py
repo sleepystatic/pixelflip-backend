@@ -25,11 +25,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = [
     'smoke_pro_gate.py',
+    'smoke_scheduler_config.py',
     'smoke_fb_description.py',
     'smoke_fb_browser_memory.py',
     'smoke_cl_description.py',
     'smoke_ou_description.py',
     'smoke_mc_description.py',
+    'smoke_desc_cache.py',
     'smoke_mc_proxy_route.py',
     'smoke_multiuser.py',
     'smoke_search_cache.py',

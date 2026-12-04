@@ -374,7 +374,8 @@ def get_db_connection():
         # connection has to guarantee the table exists — same reason as above.
         ensure_term_include_table(conn)
         # Same reason again, for scan_description (migration 015).
-        # get_active_users() SELECTs the column on the very first cycle, and the
+        # The scheduler in main() SELECTs the column on its very first cycle (as
+        # does get_active_users()), and the
         # scraper thread starts at app.py IMPORT time — before any HTTP request
         # has caused app.py to run its own ensure chain. Miss this and the query
         # dies on UndefinedColumn, which surfaces as a scanner that says "armed"
@@ -453,10 +454,8 @@ def get_active_users():
                 # Pro-gated here as well as on save, for the same reason
                 # eff_ai is: a row that predates a downgrade, or one edited
                 # directly, must not buy a fetch-per-listing on three
-                # marketplaces.
-                'scan_description': (bool(row.get('scan_description'))
-                                     and tier == 'pro'
-                                     and _description_scan_enabled()),
+                # marketplaces. Same helper as the scheduler in main().
+                'scan_description': _scan_description_allowed(row, tier),
             })
         return users
     finally:
@@ -663,6 +662,76 @@ def warn_descriptions_unavailable(platform, fetched, missing, log_callback, user
         "unaffected." % (platform, missing, '' if missing == 1 else 's', '—'),
         'error',
     )
+
+
+# ---------------------------------------------------------------------------
+# Description cache for Facebook and Mercari (2026-12-02)
+# ---------------------------------------------------------------------------
+# (platform, item id) -> (stored_at, body text; '' = the seller wrote nothing).
+#
+# A listing whose DESCRIPTION filtered it out is never saved, so known_links
+# cannot skip it, and every scan bought its item page again: every five
+# minutes, for as long as it stayed in the search results. That is ~170KB and
+# ~4s per page on Facebook through the metered residential proxy, ~232KB on
+# Mercari, and the same item pages hit over and over is the pattern most likely
+# to look automated. OfferUp has had this cache since 2026-11-23
+# (_OU_DETAIL_CACHE); Craigslist reads its body from a page it fetches anyway.
+#
+# The TEXT is stored, never the verdict, so every scan re-judges the listing
+# against the user's CURRENT keywords, and one read serves every user who meets
+# that listing. Only an answer about the listing asked for is stored (its own
+# record was on the page): never a wall, a challenge, a failed fetch or a page
+# that did not carry it. Those are retried on the next scan, as before.
+#
+# The cost is staleness: a seller's edit is seen up to one TTL late.
+# DESCRIPTION_CACHE_TTL_SEC=0 turns the cache off.
+_DESC_CACHE = {}
+_DESC_CACHE_LOCK = threading.Lock()
+_DESC_CACHE_MAX = 4000
+
+
+def _desc_cache_ttl():
+    """Seconds a description is reused. Default 6h, like OfferUp's."""
+    try:
+        return float(os.getenv('DESCRIPTION_CACHE_TTL_SEC', '21600'))
+    except ValueError:
+        return 21600.0
+
+
+def _desc_cache_get(platform, item_id):
+    """The remembered body ('' = the seller left it blank), or None."""
+    ttl = _desc_cache_ttl()
+    if not item_id or ttl <= 0:
+        return None
+    key = (platform, str(item_id))
+    with _DESC_CACHE_LOCK:
+        hit = _DESC_CACHE.get(key)
+        if hit is None:
+            return None
+        if time.time() - hit[0] > ttl:
+            del _DESC_CACHE[key]
+            return None
+        return hit[1]
+
+
+def _desc_cache_put(platform, item_id, description):
+    """Remember one ANSWERED read. Callers must not store a failure."""
+    ttl = _desc_cache_ttl()
+    if not item_id or ttl <= 0:
+        return
+    with _DESC_CACHE_LOCK:
+        now = time.time()
+        _DESC_CACHE[(platform, str(item_id))] = (now, description or '')
+        if len(_DESC_CACHE) > _DESC_CACHE_MAX:
+            # Expired entries first (a get only removes the one it touches),
+            # then the oldest, down to 90% so this is not a sort on every put.
+            for k in [k for k, v in _DESC_CACHE.items() if now - v[0] > ttl]:
+                del _DESC_CACHE[k]
+            keep = int(_DESC_CACHE_MAX * 0.9)
+            if len(_DESC_CACHE) > keep:
+                oldest = sorted(_DESC_CACHE, key=lambda k2: _DESC_CACHE[k2][0])
+                for k in oldest[:len(_DESC_CACHE) - keep]:
+                    del _DESC_CACHE[k]
 
 
 def _notify_scrape_digest(user_id, new_listings, prefs, log_callback=None,
@@ -1324,6 +1393,25 @@ def _description_scan_enabled():
     lives here; DESCRIPTION_SCAN_ENABLED=0 on Render is the off switch.
     """
     return _env_flag('DESCRIPTION_SCAN_ENABLED', True)
+
+
+def _scan_description_allowed(row, tier):
+    """
+    May this scan buy description fetches? The user's own toggle
+    (user_settings.scan_description), a Pro plan, and the master switch.
+
+    The ONE place that decides it, for both readers of user_settings. Until
+    2026-12-02 only get_active_users() applied it, and production never calls
+    get_active_users(): the scheduler in main() builds each scan's config from
+    its own SELECT, which never asked for the column. So every scheduled scan
+    passed scan_description=False, and the feature never ran in production
+    from 2026-11-20 to 2026-12-02 (handoff §24). The tests exercised
+    get_active_users() with a fake cursor that returned every column whatever
+    the SELECT named, so they could not see it.
+    """
+    return (bool((row or {}).get('scan_description'))
+            and (tier or '').strip().lower() == 'pro'
+            and _description_scan_enabled())
 
 
 
@@ -5765,8 +5853,18 @@ def _mercari_item_delay_sec():
 
 
 def _mercari_description_from_item_html(html, item_id=None):
+    """The seller's body text from a Mercari item page, or None. See _mercari_item_body."""
+    return _mercari_item_body(html, item_id)[1]
+
+
+def _mercari_item_body(html, item_id=None):
     """
-    The seller's body text from a Mercari item page, or None.
+    (found, text) for a Mercari item page.
+
+    found=True when the page carried THIS item's own record. text is then its
+    body, or None when the seller left it blank, which is still an answer and
+    may be cached (_desc_cache_put). found=False means the page did not identify
+    the item (a redirect from a removed listing, a layout change): no answer.
 
     Measured on a live item 2026-09-15. Two usable sources:
 
@@ -5783,7 +5881,8 @@ def _mercari_description_from_item_html(html, item_id=None):
     is indistinguishable from the filter being broken.
     """
     if not html:
-        return None
+        return False, None
+    found = False
     m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
     if m:
         try:
@@ -5806,25 +5905,27 @@ def _mercari_description_from_item_html(html, item_id=None):
                               if str(k).startswith('ItemDetail:') and isinstance(v, dict)]
                 node = candidates[0] if len(candidates) == 1 else None
             if isinstance(node, dict):
+                # The item's own record: from here on, no body means blank.
+                found = True
                 d = node.get('description')
                 if isinstance(d, str) and d.strip():
-                    return d.strip()
+                    return True, d.strip()
 
     # JSON-LD carries the identical text but is NOT keyed by id, so it is only
     # trustworthy once we know the page really is about the item we asked for.
     # Without this a redirect (a removed listing lands elsewhere) would hand back
     # the replacement's body under the original's id.
     if item_id and item_id not in html:
-        return None
+        return False, None
     for blob in re.findall(r'<script type="application/ld\+json"[^>]*>(.*?)</script>',
                            html, re.S):
         try:
-            found = _mercari_ld_description(json.loads(blob))
+            body = _mercari_ld_description(json.loads(blob))
         except (ValueError, TypeError):
             continue
-        if found:
-            return found
-    return None
+        if body:
+            return True, body
+    return found, None
 
 
 def _mercari_ld_description(node):
@@ -6000,6 +6101,10 @@ def _mercari_fetch_description(session, link, log_callback=None, user_id=None, d
     Returns None both when the page was challenged and when the seller wrote
     nothing, so the two are logged distinctly — a scraper that comes back empty
     has to say which it was.
+
+    Always a live request. The scan loop asks _desc_cache_get first; this
+    stores the answer (body or blank) when the page carried the item's own
+    record, and never a challenge or a page that did not.
     """
     item_id = _mercari_item_id_from_link(link)
     if not item_id:
@@ -6015,7 +6120,15 @@ def _mercari_fetch_description(session, link, log_callback=None, user_id=None, d
                          "challenge, so keyword filters matched its title only.",
                          'info')
         return None
-    desc = _mercari_description_from_item_html(html, item_id)
+    found, desc = _mercari_item_body(html, item_id)
+    if not found:
+        if debug and log_callback:
+            log_callback(user_id,
+                         f"Mercari description: item {item_id}'s page did not carry "
+                         "its details (removed or redirected), so keyword filters "
+                         "matched its title only.", 'info')
+        return None
+    _desc_cache_put('mercari', item_id, desc)
     if desc is None and debug and log_callback:
         log_callback(user_id,
                      f"Mercari description: item {item_id} has no body text "
@@ -6027,8 +6140,10 @@ def scrape_mercari_for_user(user_id, zip_code, search_radius, search_terms, excl
                             debug=False, log_callback=None, known_links=None,
                             scan_description=False):
     listings = []
-    desc_fetched = 0
-    desc_missing = 0
+    desc_fetched = 0        # bodies fetched this scan
+    desc_missing = 0        # fetches with no body (challenged, or blank)
+    desc_reused = 0         # bodies from _desc_cache_get: no request at all
+    desc_reused_blank = 0   # ...of which the seller left blank
     skipped_desc = 0
     # Opened lazily and only if a description is actually needed, so a scan that
     # never wants one never builds a session.
@@ -6198,16 +6313,28 @@ def scrape_mercari_for_user(user_id, zip_code, search_radius, search_terms, excl
                     # so a ~234KB item page is only ever bought for a listing
                     # that would otherwise be reported.
                     if want_desc:
-                        if desc_fetched or desc_missing:
-                            _d = _mercari_item_delay_sec()
-                            if _d > 0:
-                                time.sleep(_d)
-                        description = _mercari_fetch_description(
-                            _desc_session(), link, log_callback, user_id, debug)
-                        if description:
-                            desc_fetched += 1
+                        # Read on an earlier scan (anyone's): no request and no
+                        # pause, judged below against today's keywords.
+                        remembered = _desc_cache_get(
+                            'mercari', _mercari_item_id_from_link(link))
+                        if remembered is not None:
+                            description = remembered or None
+                            desc_reused += 1
+                            if not description:
+                                desc_reused_blank += 1
                         else:
-                            desc_missing += 1
+                            # Pause between REQUESTS only: a remembered body
+                            # costs nothing to space out.
+                            if desc_fetched or desc_missing:
+                                _d = _mercari_item_delay_sec()
+                                if _d > 0:
+                                    time.sleep(_d)
+                            description = _mercari_fetch_description(
+                                _desc_session(), link, log_callback, user_id, debug)
+                            if description:
+                                desc_fetched += 1
+                            else:
+                                desc_missing += 1
                         if is_excluded(title, price, exclusions, search_terms,
                                        matched_term, description=description):
                             skipped_desc += 1
@@ -6237,12 +6364,15 @@ def scrape_mercari_for_user(user_id, zip_code, search_radius, search_terms, excl
             pass
     for _own in _own_desc_session:
         _own.close()
-    warn_descriptions_unavailable('Mercari', desc_fetched, desc_missing,
-                                  log_callback, user_id)
+    # A remembered body counts as read and a remembered blank as missing, exactly
+    # as when it was fetched, so this red line fires in the same cases as before.
+    warn_descriptions_unavailable('Mercari', desc_fetched + desc_reused - desc_reused_blank,
+                                  desc_missing + desc_reused_blank, log_callback, user_id)
     if debug and log_callback:
         desc_note = ''
-        if desc_fetched or desc_missing or skipped_desc:
+        if desc_fetched or desc_missing or desc_reused or skipped_desc:
             desc_note = (f' (descriptions: {desc_fetched} read'
+                         + (f', {desc_reused} reused from earlier scans' if desc_reused else '')
                          + (f', {desc_missing} unavailable' if desc_missing else '')
                          + (f', {skipped_desc} filtered out on body keywords' if skipped_desc else '')
                          + ')')
@@ -7050,8 +7180,21 @@ def _fb_item_url(listing_id):
 
 
 def _fb_description_from_item_html(html, listing_id=None):
+    """The seller's body text from an item page, or None. See _fb_item_body."""
+    return _fb_item_body(html, listing_id)[1]
+
+
+def _fb_item_body(html, listing_id=None):
     """
-    The seller's body text from an item page, or None.
+    (found, text) for an item page.
+
+    found=True when the listing's OWN record carrying the description key was on
+    the page. text is then its body, or None when the seller left it blank
+    (`redacted_description: null`), which is still an answer and may be cached
+    (_desc_cache_put). found=False means the page did not carry that record (a
+    wall, a layout change, another listing): no answer. In the committed
+    fixtures the key occurs exactly once, on the requested listing's full
+    record; the related-items rail never carries it.
 
     Measured 2026-08-29 on live listings: Facebook SERVER-RENDERS the body into
     the inline Relay JSON as `redacted_description: {"text": ...}`, and it is
@@ -7072,7 +7215,8 @@ def _fb_description_from_item_html(html, listing_id=None):
     key fails closed instead of attributing a stranger's text to a listing.
     """
     if not html:
-        return None
+        return False, None
+    found = False
     for m in re.finditer(re.escape(_FB_DESC_KEY) + r'\s*:', html):
         blob = _fb_json_object_at(html, m.start())
         if not blob:
@@ -7085,6 +7229,7 @@ def _fb_description_from_item_html(html, listing_id=None):
             continue
         if listing_id and str(obj.get('id') or '') != str(listing_id):
             continue
+        found = True
         raw = obj.get('redacted_description')
         if isinstance(raw, dict):
             text = raw.get('text')
@@ -7094,8 +7239,8 @@ def _fb_description_from_item_html(html, listing_id=None):
             # null — a seller who left the body blank. Not an error.
             text = None
         if text and str(text).strip():
-            return str(text).strip()
-    return None
+            return True, str(text).strip()
+    return found, None
 
 
 def _term_wants_description(term_cfg):
@@ -7144,6 +7289,10 @@ def _fb_fetch_description(session, link, log_callback=None, user_id=None, debug=
     Returns None both when the page was blocked and when the seller left the
     body blank, so the two are logged distinctly — a scraper returning nothing
     must say which it was.
+
+    Always a live request. The scan loop asks _desc_cache_get first; this
+    stores the answer (body or blank) when the page carried the listing's own
+    record, and never a wall, a failed fetch or a page that did not.
     """
     listing_id = _fb_listing_id_from_link(link)
     if not listing_id:
@@ -7186,7 +7335,15 @@ def _fb_fetch_description(session, link, log_callback=None, user_id=None, debug=
                          "— keyword filters fell back to the title for it." % listing_id,
                          'info')
         return None
-    desc = _fb_description_from_item_html(html, listing_id)
+    found, desc = _fb_item_body(html, listing_id)
+    if not found:
+        if debug and log_callback:
+            log_callback(user_id,
+                         "Facebook description: item %s's page did not carry its "
+                         "details (removed, or the page changed) — keyword filters "
+                         "fell back to the title for it." % listing_id, 'info')
+        return None
+    _desc_cache_put('facebook', listing_id, desc)
     if desc is None and debug and log_callback:
         log_callback(user_id,
                      "Facebook description: item %s has no body text (page fetched "
@@ -7853,8 +8010,10 @@ def scrape_facebook_for_user(user_id, zip_code, search_radius, search_terms, exc
     user_coords = _zip_to_latlon(zip_code)
     skipped_far = 0
     skipped_stale = 0
-    desc_fetched = 0
-    desc_missing = 0
+    desc_fetched = 0        # bodies fetched this scan
+    desc_missing = 0        # fetches with no body (blocked, or blank)
+    desc_reused = 0         # bodies from _desc_cache_get: no request at all
+    desc_reused_blank = 0   # ...of which the seller left blank
     skipped_desc = 0
     if search_radius and not user_coords and log_callback:
         log_callback(
@@ -8107,23 +8266,36 @@ def scrape_facebook_for_user(user_id, zip_code, search_radius, search_terms, exc
                         # reported. Vision at ~1.3s ahead of this at ~3.9s is the
                         # cheaper order, not an oversight.
                         if want_desc:
-                            # Space out consecutive item pages, but never delay
-                            # the first — a typical scan fetches exactly one
-                            # (47 of the last 67 scans found a single new
-                            # listing) and should pay nothing for pacing.
-                            if desc_fetched or desc_missing:
-                                _item_delay = _fb_item_delay_sec()
-                                if _item_delay > 0:
-                                    time.sleep(_item_delay)
-                            description = _fb_fetch_description(
-                                _desc_session(), link, log_callback, user_id, debug)
-                            if description:
-                                desc_fetched += 1
+                            # Read on an earlier scan (anyone's): no navigation
+                            # and no pause, judged below against today's keywords.
+                            # Without this, a listing its body filtered out was
+                            # fetched again on every scan (it is never saved).
+                            remembered = _desc_cache_get(
+                                'facebook', _fb_listing_id_from_link(link))
+                            if remembered is not None:
+                                description = remembered or None
+                                desc_reused += 1
+                                if not description:
+                                    desc_reused_blank += 1
                             else:
-                                # Blocked or genuinely blank — _fb_fetch_description
-                                # logs which. Filtering falls back to title-only for
-                                # this listing rather than dropping it outright.
-                                desc_missing += 1
+                                # Space out consecutive item pages, but never delay
+                                # the first — a typical scan fetches exactly one
+                                # (47 of the last 67 scans found a single new
+                                # listing) and should pay nothing for pacing. Only
+                                # requests count: a remembered body costs nothing.
+                                if desc_fetched or desc_missing:
+                                    _item_delay = _fb_item_delay_sec()
+                                    if _item_delay > 0:
+                                        time.sleep(_item_delay)
+                                description = _fb_fetch_description(
+                                    _desc_session(), link, log_callback, user_id, debug)
+                                if description:
+                                    desc_fetched += 1
+                                else:
+                                    # Blocked or genuinely blank — _fb_fetch_description
+                                    # logs which. Filtering falls back to title-only for
+                                    # this listing rather than dropping it outright.
+                                    desc_missing += 1
                             if is_excluded(title, price, exclusions, search_terms,
                                            matched_term, description=description):
                                 skipped_desc += 1
@@ -8160,14 +8332,17 @@ def scrape_facebook_for_user(user_id, zip_code, search_radius, search_terms, exc
                         'error',
                     )
 
-        warn_descriptions_unavailable('Facebook', desc_fetched, desc_missing,
-                                      log_callback, user_id)
+        # A remembered body counts as read and a remembered blank as missing,
+        # exactly as when fetched, so this red line fires in the same cases.
+        warn_descriptions_unavailable('Facebook', desc_fetched + desc_reused - desc_reused_blank,
+                                      desc_missing + desc_reused_blank, log_callback, user_id)
         if debug and log_callback:
             far_note = f' ({skipped_far} beyond {search_radius} mi)' if skipped_far else ''
             stale_note = f' ({skipped_stale} older than {max_age_days}d)' if skipped_stale else ''
             desc_note = ''
-            if desc_fetched or desc_missing or skipped_desc:
+            if desc_fetched or desc_missing or desc_reused or skipped_desc:
                 desc_note = (f' (descriptions: {desc_fetched} read'
+                             + (f', {desc_reused} reused from earlier scans' if desc_reused else '')
                              + (f', {desc_missing} unavailable' if desc_missing else '')
                              + (f', {skipped_desc} filtered out on body keywords' if skipped_desc else '')
                              + ')')
@@ -8833,6 +9008,24 @@ def _scrape_for_user_impl(user_config, log_callback=None, debug=False):
             "info",
         )
 
+    # Say when this scan reads descriptions, and for which terms. Nothing on the
+    # console showed it before, so a scheduler that never passed the setting
+    # (2026-11-20 to 2026-12-02, handoff §24) looked exactly like a scan that
+    # simply had no new listings to fetch a description for.
+    if log_callback and user_config.get('scan_description'):
+        desc_terms = [t for t, cfg in search_terms.items() if _term_wants_description(cfg)]
+        if desc_terms:
+            shown = ", ".join(repr(t) for t in desc_terms[:12])
+            if len(desc_terms) > 12:
+                shown += f" … (+{len(desc_terms) - 12} more)"
+            log_callback(
+                user_id,
+                f"Description scan: on for {shown} (terms with include or exclude "
+                "words). New listings there are checked against the description "
+                "too, not just the title.",
+                "info",
+            )
+
     exclusions = get_user_exclusions(user_id)
     notify_prefs = get_user_notification_prefs(user_id)
     seen_listings = get_seen_listings(user_id)
@@ -9005,10 +9198,11 @@ def _scrape_for_user_impl(user_config, log_callback=None, debug=False):
             batch = fn(user_id, zip_code, user_config['search_radius'], search_terms,
                        exclusions, user_config['ai_enabled'], user_config['ai_strictness'],
                        debug, log_callback, known_links=known_links,
-                       # Already Pro-clamped and master-switched in
-                       # get_active_users(). Every platform takes the argument so
-                       # this dispatch stays uniform; Facebook is the only one
-                       # that acts on it so far (Craigslist/OfferUp/Mercari next).
+                       # Already Pro-clamped and master-switched by
+                       # _scan_description_allowed() when the scheduler built
+                       # this config. A config without the key means OFF. Every
+                       # platform takes the argument so this dispatch stays
+                       # uniform.
                        scan_description=bool(user_config.get('scan_description')))
         except Exception as e:
             # One marketplace failing is not the scrape failing. Report it and
@@ -9282,6 +9476,7 @@ def main(log_callback=None, health_callback=None):
                            ai_enabled, ai_strictness, check_interval_minutes,
                            plan_tier, is_pro,
                            buyer_include_local, buyer_include_shipping,
+                           scan_description,
                            EXTRACT(EPOCH FROM last_scraped_at) as last_scraped_ts
                     FROM user_settings
                     WHERE is_active = TRUE;
@@ -9333,6 +9528,9 @@ def main(log_callback=None, health_callback=None):
                 user_cfg = {**dict(user), 'plan_tier': tier}
                 user_cfg['buyer_include_local'] = bool(user.get('buyer_include_local', True))
                 user_cfg['buyer_include_shipping'] = bool(user.get('buyer_include_shipping', True))
+                # Raw toggle in, entitlement out: Pro and the master switch
+                # are applied here, the same way get_active_users() does.
+                user_cfg['scan_description'] = _scan_description_allowed(user, tier)
 
                 # Cadence is per TERM on every tier now, so this is the whole
                 # gate — a user is due as soon as ANY of their terms is. It used

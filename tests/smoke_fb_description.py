@@ -176,6 +176,9 @@ def unpatch():
 
 def run(cfg, scan_description):
     del FETCHES[:]
+    # Every case starts cold. The cases share one listing, and since 2026-12-02 a
+    # body read in one scan is reused by the next (smoke_desc_cache.py).
+    S._DESC_CACHE.clear()
     patch()
     try:
         return S.scrape_facebook_for_user(
@@ -246,6 +249,7 @@ def run_bl(cfg, browserless_ok):
     del BL_CALLS[:]
     del SESSION_FETCHES[:]
     del FETCHES[:]
+    S._DESC_CACHE.clear()   # cold, as in run(): the item page must really be fetched
     os.environ['FB_BROWSERLESS'] = '1'
     orig_bl = S._fb_browserless_fetch
     S._fb_browserless_fetch = (lambda *a, **k: fake_browserless(*a, **k)) if browserless_ok         else (lambda *a, **k: ('', False))

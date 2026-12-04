@@ -170,6 +170,9 @@ def unpatch():
 
 def run(cfg, scan_description=True):
     del FETCHES[:]
+    # Every case starts cold. The cases share one listing, and since 2026-12-02 a
+    # body read in one scan is reused by the next (smoke_desc_cache.py).
+    S._DESC_CACHE.clear()
     os.environ['MERCARI_ITEM_DELAY_SEC'] = '0'
     os.environ['MAX_LISTING_AGE_DAYS'] = '3650'
     patch()
